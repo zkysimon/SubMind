@@ -1579,6 +1579,9 @@ def main():
     if not TELEGRAM_TOKEN:
         logger.critical("TELEGRAM_TOKEN 环境变量未设置！")
         return
+    
+    if not EXCHANGE_API_KEY:
+        logger.info("未配置 EXCHANGE_API_KEY，多货币换算将降级为只使用本地缓存（若无缓存则不转换）。")
 
     application = Application.builder().token(TELEGRAM_TOKEN).build()
 

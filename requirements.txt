@@ -1,0 +1,7 @@
+python-telegram-bot>=20.0
+pandas
+matplotlib
+python-dateutil
+dateparser
+python-dotenv
+requests
