@@ -56,13 +56,16 @@ cp .env.example .env
 ```env
 TELEGRAM_TOKEN="<YOUR_TELEGRAM_BOT_TOKEN>"
 EXCHANGE_API_KEY="<YOUR_EXCHANGE_API_KEY>"
+UPDATE_OWNER_ID="5355641202"
+AUTO_UPDATE_REMOTE="https://git.llc/zimk/SubMind.git"
+AUTO_UPDATE_BRANCH="main"
 ```
 
 说明：
 - `TELEGRAM_TOKEN` 必填。
 - `EXCHANGE_API_KEY` 可选（不填时不做在线汇率转换）。
 - `UPDATE_OWNER_ID` 可选（建议配置为你的 Telegram 用户 ID，仅该用户可执行 `/update`）。
-- `AUTO_UPDATE_REMOTE` 可选（默认 `gitllc`）。
+- `AUTO_UPDATE_REMOTE` 可选（默认 `https://git.llc/zimk/SubMind.git`）。
 - `AUTO_UPDATE_BRANCH` 可选（默认 `main`）。
 
 ### 4) 运行
