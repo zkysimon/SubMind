@@ -115,6 +115,8 @@ def get_chinese_font():
 # --- 数据库初始化与迁移 ---
 def init_db():
     with get_db_connection() as conn:
+        # Keep schema edits, trigger replacement and token rotation atomic.
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -143,24 +145,16 @@ def init_db():
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN reminder_days INTEGER DEFAULT 3")
         if 'reminder_on_due_date' not in columns:
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN reminder_on_due_date BOOLEAN DEFAULT TRUE")
-        # SQLite 主键可能被复用。新增订阅或切换续费周期/模式时，使旧按钮失效。
-        if 'renewal_token' not in columns:
-            cursor.execute("ALTER TABLE subscriptions ADD COLUMN renewal_token TEXT")
-        cursor.execute("UPDATE subscriptions SET renewal_token = hex(randomblob(7)) WHERE renewal_token IS NULL")
-        for event, clause in (("insert", "INSERT"), ("change", "UPDATE OF next_due, renewal_type")):
-            cursor.execute(f"""
-                CREATE TRIGGER IF NOT EXISTS renewal_token_{event}
-                AFTER {clause} ON subscriptions
-                BEGIN
-                    UPDATE subscriptions SET renewal_token = hex(randomblob(7)) WHERE id = NEW.id;
-                END
-            """)
         if 'notes' not in columns:
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN notes TEXT")
         if 'last_reminded_date' not in columns:
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN last_reminded_date DATE")
         if 'renewal_base' not in columns:
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN renewal_base TEXT DEFAULT 'today'")
+
+        if 'renewal_token' not in columns:
+            cursor.execute("ALTER TABLE subscriptions ADD COLUMN renewal_token TEXT")
+        migrate_renewal_token_triggers(cursor)
 
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS categories (
@@ -179,11 +173,44 @@ def init_db():
                 PRIMARY KEY (from_currency, to_currency)
             )
         ''')
-        migrate_frequency_data(conn, cursor)
-        conn.commit()
+        migrate_frequency_data(cursor)
 
 
-def migrate_frequency_data(conn, cursor):
+def migrate_renewal_token_triggers(cursor):
+    # SQLite may reuse IDs: every inserted subscription needs a new token.
+    cursor.execute("""
+        CREATE TRIGGER IF NOT EXISTS renewal_token_insert
+        AFTER INSERT ON subscriptions
+        BEGIN
+            UPDATE subscriptions SET renewal_token = hex(randomblob(7)) WHERE id = NEW.id;
+        END
+    """)
+    has_v2 = cursor.execute("""
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'trigger' AND name = 'renewal_token_change_v2'
+    """).fetchone()
+    if has_v2:
+        cursor.execute("UPDATE subscriptions SET renewal_token = hex(randomblob(7)) WHERE renewal_token IS NULL")
+        return
+
+    cursor.execute("DROP TRIGGER IF EXISTS renewal_token_change")
+    cursor.execute("""
+        CREATE TRIGGER renewal_token_change_v2
+        AFTER UPDATE OF next_due, renewal_type, renewal_base, frequency_unit, frequency_value ON subscriptions
+        WHEN OLD.next_due IS NOT NEW.next_due
+          OR OLD.renewal_type IS NOT NEW.renewal_type
+          OR OLD.renewal_base IS NOT NEW.renewal_base
+          OR OLD.frequency_unit IS NOT NEW.frequency_unit
+          OR OLD.frequency_value IS NOT NEW.frequency_value
+        BEGIN
+            UPDATE subscriptions SET renewal_token = hex(randomblob(7)) WHERE id = NEW.id;
+        END
+    """)
+    # Old buttons may already predate a rule edit. Revoke once on upgrade.
+    cursor.execute("UPDATE subscriptions SET renewal_token = hex(randomblob(7))")
+
+
+def migrate_frequency_data(cursor):
     cursor.execute("SELECT id, frequency FROM subscriptions WHERE frequency IS NOT NULL AND frequency_unit IS NULL")
     subs_to_migrate = cursor.fetchall()
     if not subs_to_migrate:
@@ -198,7 +225,6 @@ def migrate_frequency_data(conn, cursor):
         if unit and value:
             cursor.execute("UPDATE subscriptions SET frequency_unit = ?, frequency_value = ? WHERE id = ?",
                            (unit, value, sub_id))
-    conn.commit()
 
 
 init_db()
