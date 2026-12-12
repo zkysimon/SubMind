@@ -43,6 +43,12 @@ TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')
 EXCHANGE_API_KEY = os.getenv('EXCHANGE_API_KEY')
 PROJECT_NAME = "SubMind"
 DB_FILE = 'submind.db'
+REMINDER_TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def reminder_today():
+    return datetime.datetime.now(REMINDER_TZ).date()
+
 
 # 自动更新配置
 UPDATE_OWNER_ID = os.getenv('UPDATE_OWNER_ID')  # 仅允许此用户执行 /update
@@ -137,6 +143,18 @@ def init_db():
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN reminder_days INTEGER DEFAULT 3")
         if 'reminder_on_due_date' not in columns:
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN reminder_on_due_date BOOLEAN DEFAULT TRUE")
+        # SQLite 主键可能被复用。新增订阅或切换续费周期/模式时，使旧按钮失效。
+        if 'renewal_token' not in columns:
+            cursor.execute("ALTER TABLE subscriptions ADD COLUMN renewal_token TEXT")
+        cursor.execute("UPDATE subscriptions SET renewal_token = hex(randomblob(7)) WHERE renewal_token IS NULL")
+        for event, clause in (("insert", "INSERT"), ("change", "UPDATE OF next_due, renewal_type")):
+            cursor.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS renewal_token_{event}
+                AFTER {clause} ON subscriptions
+                BEGIN
+                    UPDATE subscriptions SET renewal_token = hex(randomblob(7)) WHERE id = NEW.id;
+                END
+            """)
         if 'notes' not in columns:
             cursor.execute("ALTER TABLE subscriptions ADD COLUMN notes TEXT")
         if 'last_reminded_date' not in columns:
@@ -237,9 +255,9 @@ def convert_currency(amount, from_curr, to_curr):
 
 
 def parse_date(date_string: str) -> str:
-    today = datetime.datetime.now()
+    today = datetime.datetime.now(REMINDER_TZ).replace(tzinfo=None)
     try:
-        dt = dateparser.parse(date_string, languages=['en', 'zh'], settings={'TIMEZONE': 'Asia/Shanghai', 'RETURN_AS_TIMEZONE_AWARE': False})
+        dt = dateparser.parse(date_string, languages=['en', 'zh'], settings={'RELATIVE_BASE': today, 'TIMEZONE': 'Asia/Shanghai', 'RETURN_AS_TIMEZONE_AWARE': False})
         if not dt:
             return None
         has_year_info = any(c in date_string for c in ['年', '/']) or (re.search(r'\d{4}', date_string) is not None)
@@ -276,11 +294,11 @@ def calculate_renewal_due_date(renewal_base, next_due, unit, value):
             base = datetime.datetime.strptime(next_due, '%Y-%m-%d').date() if next_due else None
         except (ValueError, TypeError):
             base = None
-        today = datetime.date.today()
+        today = reminder_today()
         if base is None or base < today:
             base = today
     else:
-        base = datetime.date.today()
+        base = reminder_today()
     return calculate_new_due_date(base, unit, value)
 
 
@@ -358,11 +376,11 @@ def _get_new_sub_data_or_end(update: Update, context: CallbackContext):
 
 
 # --- 自动任务 ---
-def update_past_due_dates():
-    today = datetime.date.today()
+def update_past_due_dates(today=None):
+    today = today or reminder_today()
     with get_db_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM subscriptions WHERE next_due < ? AND renewal_type = 'auto'", (today,))
+        cursor.execute("SELECT * FROM subscriptions WHERE next_due < ? AND renewal_type = 'auto'", (today.isoformat(),))
         past_due_subs = cursor.fetchall()
         if not past_due_subs:
             return
@@ -370,24 +388,34 @@ def update_past_due_dates():
             try:
                 last_due_date = datetime.datetime.strptime(sub['next_due'], '%Y-%m-%d').date()
                 new_due_date = last_due_date
-                while new_due_date <= today:
+                while new_due_date < today:
                     calculated_date = calculate_new_due_date(new_due_date, sub['frequency_unit'],
                                                              sub['frequency_value'])
-                    if calculated_date:
-                        new_due_date = calculated_date
-                    else:
-                        break
+                    if not calculated_date or calculated_date <= new_due_date:
+                        raise ValueError("无效续费周期")
+                    new_due_date = calculated_date
                 if new_due_date > last_due_date:
-                    cursor.execute("UPDATE subscriptions SET next_due = ? WHERE id = ?",
-                                   (new_due_date.strftime('%Y-%m-%d'), sub['id']))
+                    cursor.execute("UPDATE subscriptions SET next_due = ? WHERE id = ? AND next_due = ? "
+                                   "AND renewal_type = 'auto' AND renewal_token = ?",
+                                   (new_due_date.isoformat(), sub['id'], sub['next_due'], sub['renewal_token']))
             except Exception as e:
                 logger.error(f"Failed to update subscription {sub['id']}: {e}")
         conn.commit()
 
 
+_reminder_lock = asyncio.Lock()
+
+
 async def check_and_send_reminders(context: CallbackContext):
+    # 启动补跑可能与每日任务重合。
+    async with _reminder_lock:
+        await _run_reminders(context)
+
+
+async def _run_reminders(context: CallbackContext):
     logger.info("Running job: Checking for subscription reminders...")
-    today = datetime.date.today()
+    today = reminder_today()
+    update_past_due_dates(today)
     today_str = today.strftime('%Y-%m-%d')
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -407,7 +435,7 @@ async def check_and_send_reminders(context: CallbackContext):
 
             if renewal_type == 'manual':
                 keyboard = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("✅ 我已续费", callback_data=f"renewfromremind_{sub['id']}")]
+                    [InlineKeyboardButton("✅ 我已续费", callback_data=renewal_callback("renewfromremind", sub))]
                 ])
 
             if sub['reminder_on_due_date'] and due_date == today:
@@ -435,7 +463,8 @@ async def check_and_send_reminders(context: CallbackContext):
                 # 记录今天已发送提醒
                 with get_db_connection() as update_conn:
                     update_cursor = update_conn.cursor()
-                    update_cursor.execute("UPDATE subscriptions SET last_reminded_date = ? WHERE id = ?", (today_str, sub['id']))
+                    update_cursor.execute("UPDATE subscriptions SET last_reminded_date = ? WHERE id = ? AND renewal_token = ?",
+                                          (today_str, sub['id'], sub['renewal_token']))
                     update_conn.commit()
                 logger.info(f"Reminder sent for sub_id {sub['id']}")
 
@@ -1111,7 +1140,7 @@ async def show_subscription_view(update: Update, context: CallbackContext, sub_i
         [InlineKeyboardButton("🔔 提醒设置", callback_data=f'remind_{sub_id}')]
     ]
     if renewal_type == 'manual':
-        keyboard_buttons.insert(0, [InlineKeyboardButton("✅ 续费", callback_data=f'renewmanual_{sub_id}')])
+        keyboard_buttons.insert(0, [InlineKeyboardButton("✅ 续费", callback_data=renewal_callback("renewmanual", sub))])
     if 'list_subs_in_category' in context.user_data:
         cat_filter = context.user_data['list_subs_in_category']
         category_id = context.user_data.get('list_subs_in_category_id')
@@ -1131,8 +1160,49 @@ async def show_subscription_view(update: Update, context: CallbackContext, sub_i
                                                   parse_mode='HTML')
 
 
+def renewal_callback(action, sub):
+    return f"{action}_{sub['id']}_{sub['next_due']}_{sub['renewal_token']}"
+
+
+async def handle_renewal(update, context):
+    query = update.callback_query
+    parts = query.data.split('_')
+    stale = "此续费按钮已失效，请重新打开订阅详情。"
+    if len(parts) != 4:
+        await query.answer(stale, show_alert=True)
+        return
+    action, sub_id, expected_due, token = parts
+    params = (sub_id, query.from_user.id, expected_due, token)
+    condition = "id = ? AND user_id = ? AND next_due = ? AND renewal_token = ? AND renewal_type = 'manual'"
+    result = stale
+    updated = False
+    with get_db_connection() as conn:
+        sub = conn.execute("SELECT * FROM subscriptions WHERE " + condition, params).fetchone()
+        if sub:
+            new_due = calculate_renewal_due_date(
+                sub['renewal_base'], expected_due, sub['frequency_unit'], sub['frequency_value'])
+            if not new_due or new_due.isoformat() == expected_due:
+                result = "到期日未变化，请检查续费周期和起算方式。"
+            else:
+                updated = conn.execute("UPDATE subscriptions SET next_due = ? WHERE " + condition,
+                                       (new_due.isoformat(), *params)).rowcount == 1
+    if not updated:
+        await query.answer(result, show_alert=True)
+        return
+    if action == 'renewmanual':
+        await query.answer(f"✅ 续费成功！新到期日: {new_due}", show_alert=True)
+        await show_subscription_view(update, context, int(sub_id))
+    else:
+        await query.answer()
+        await query.edit_message_text(
+            text=f"✅ <b>续费成功</b>\n\n您的订阅 <code>{escape_html(sub['name'])}</code> 新的到期日为: <code>{new_due}</code>",
+            parse_mode='HTML', reply_markup=None)
+
+
 async def button_callback_handler(update: Update, context: CallbackContext):
     query = update.callback_query
+    if query.data.startswith(('renewmanual_', 'renewfromremind_')):
+        return await handle_renewal(update, context)
     await query.answer()
     data = query.data
     user_id = query.from_user.id
@@ -1187,62 +1257,6 @@ async def button_callback_handler(update: Update, context: CallbackContext):
 
     if action == 'view':
         await show_subscription_view(update, context, sub_id)
-
-    elif action == 'renewmanual':
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT next_due, frequency_unit, frequency_value, renewal_base FROM subscriptions WHERE id = ? AND user_id = ?",
-                (sub_id, user_id)
-            )
-            sub = cursor.fetchone()
-            if sub:
-                new_due_date = calculate_renewal_due_date(
-                    sub['renewal_base'], sub['next_due'], sub['frequency_unit'], sub['frequency_value'])
-                if new_due_date:
-                    new_date_str = new_due_date.strftime('%Y-%m-%d')
-                    cursor.execute(
-                        "UPDATE subscriptions SET next_due = ? WHERE id = ? AND user_id = ?",
-                        (new_date_str, sub_id, user_id)
-                    )
-                    conn.commit()
-                    await query.answer(f"✅ 续费成功！新到期日: {new_date_str}", show_alert=True)
-                    await show_subscription_view(update, context, sub_id)
-                else:
-                    await query.answer("续费失败：无法计算新的到期日期。", show_alert=True)
-            else:
-                await query.answer("续费失败：订阅不存在或无权限。", show_alert=True)
-
-    elif action == 'renewfromremind':
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT name, next_due, frequency_unit, frequency_value, renewal_base FROM subscriptions WHERE id = ? AND user_id = ?",
-                (sub_id, user_id)
-            )
-            sub = cursor.fetchone()
-            if sub:
-                new_due_date = calculate_renewal_due_date(
-                    sub['renewal_base'], sub['next_due'], sub['frequency_unit'], sub['frequency_value'])
-                if new_due_date:
-                    new_date_str = new_due_date.strftime('%Y-%m-%d')
-                    cursor.execute(
-                        "UPDATE subscriptions SET next_due = ? WHERE id = ? AND user_id = ?",
-                        (new_date_str, sub_id, user_id)
-                    )
-                    conn.commit()
-                    safe_sub_name = escape_html(sub['name'])
-                    await query.edit_message_text(
-                        text=f"✅ <b>续费成功</b>\n\n您的订阅 <code>{safe_sub_name}</code> 新的到期日为: <code>{new_date_str}</code>",
-                        parse_mode='HTML',
-                        reply_markup=None
-                    )
-                else:
-                    await query.answer("续费失败：无法计算新的到期日期。", show_alert=True)
-            else:
-                await query.answer("续费失败：此订阅可能已被删除或无权限。", show_alert=True)
-                await query.edit_message_text(text=query.message.text + "\n\n<b>（错误：此订阅不存在或无权限）</b>",
-                                              parse_mode='HTML', reply_markup=None)
 
     elif action == 'delete':
         with get_db_connection() as conn:
@@ -1870,7 +1884,7 @@ def main():
 
         app.job_queue.run_daily(
             check_and_send_reminders,
-            time=datetime.time(hour=9, minute=0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))),
+            time=datetime.time(hour=9, minute=0, tzinfo=REMINDER_TZ),
             name='daily_reminders'
         )
         # 启动后稍作等待补跑一次，避免重启导致当天的提醒被跳过（函数内部按 last_reminded_date 去重）
@@ -1946,7 +1960,7 @@ def main():
         fallbacks=[CommandHandler('cancel', cancel)]
     )
 
-    button_pattern = r'^(view_\d+|renewmanual_\d+|delete_\d+|confirmdelete_\d+|renewfromremind_\d+|list_subs_in_category_id_\d+|list_categories|list_all_subs)$'
+    button_pattern = r'^(view_\d+|renew(?:manual|fromremind)_\d+(?:_\d{4}-\d{2}-\d{2}_[A-F0-9]{14})?|delete_\d+|confirmdelete_\d+|list_subs_in_category_id_\d+|list_categories|list_all_subs)$'
 
     application.add_handler(CommandHandler('start', start))
     application.add_handler(CommandHandler('help', help_command))
