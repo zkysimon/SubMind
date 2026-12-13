@@ -217,11 +217,11 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
     async def test_delete_buttons_reject_legacy_and_reused_subscription_id(self):
         self.seed('manual', '2026-03-04')
         old = self.row()
-        old_delete = bot.delete_callback('delete', old)
+        old_delete = bot.subscription_action_callback('delete', old)
         opened = await self.click(old_delete)
         old_confirm = opened.edit_message_text.await_args.kwargs[
             'reply_markup'].inline_keyboard[0][0].callback_data
-        self.assertEqual(old_confirm, bot.delete_callback('confirmdelete', old))
+        self.assertEqual(old_confirm, bot.subscription_action_callback('confirmdelete', old))
 
         with bot.get_db_connection() as db:
             db.execute("DELETE FROM subscriptions")
@@ -259,6 +259,136 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
         deleted.answer.assert_awaited_once_with("订阅已删除")
         self.assertIsNone(self.row())
         await self.assert_stale_delete(confirm)
+
+    def settings_update(self, *, data=None, text=None, chat=100, message_id=10, user=42):
+        actor = SimpleNamespace(id=user)
+        message = SimpleNamespace(message_id=message_id, text=text, reply_text=AsyncMock())
+        query = (SimpleNamespace(data=data, from_user=actor, answer=AsyncMock(),
+                                 edit_message_text=AsyncMock()) if data is not None else None)
+        return SimpleNamespace(callback_query=query, message=message if query is None else None,
+                               effective_user=actor, effective_chat=SimpleNamespace(id=chat),
+                               effective_message=message)
+
+    def menu_button(self, update, prefix):
+        markup = update.callback_query.edit_message_text.await_args.kwargs['reply_markup']
+        data = next(btn.callback_data for row in markup.inline_keyboard for btn in row
+                    if btn.callback_data.startswith(prefix))
+        self.assertLessEqual(len(data.encode()), 64)
+        return data
+
+    def replace_settings_target(self):
+        old = self.row()
+        with bot.get_db_connection() as db:
+            db.execute('DELETE FROM subscriptions WHERE id = ?', (old['id'],))
+        self.seed('manual', '2026-03-04')
+        replacement = self.row()
+        self.assertEqual(old['id'], replacement['id'])
+        self.assertNotEqual(old['renewal_token'], replacement['renewal_token'])
+        return dict(replacement)
+
+    async def open_settings(self, kind, **kw):
+        handler = bot.edit_start if kind == 'edit' else bot.remind_settings_start
+        update = self.settings_update(data=bot.subscription_action_callback(kind, self.row()), **kw)
+        state = bot.EDIT_SELECT_FIELD if kind == 'edit' else bot.REMIND_SELECT_ACTION
+        self.assertEqual(await handler(update, self.ctx), state)
+        update.callback_query.answer.assert_awaited_once()
+        return update
+
+    async def test_legacy_reused_and_wrong_owner_settings_entries_are_rejected(self):
+        self.seed('manual', '2026-03-04')
+        old = self.row()
+        replacement = self.replace_settings_target()
+        for kind, handler in (('edit', bot.edit_start), ('remind', bot.remind_settings_start)):
+            for data, user in (
+                (f"{kind}_{old['id']}", 42),
+                (bot.subscription_action_callback(kind, old), 42),
+                (bot.subscription_action_callback(kind, replacement), 43),
+            ):
+                with self.subTest(kind=kind, user=user, data=data):
+                    update = self.settings_update(data=data, user=user)
+                    self.assertEqual(await handler(update, self.ctx), bot.ConversationHandler.END)
+                    update.callback_query.answer.assert_awaited_once_with(bot.SETTINGS_STALE, show_alert=True)
+                    update.callback_query.edit_message_text.assert_not_awaited()
+        self.assertEqual(dict(self.row()), replacement)
+
+    async def test_open_edit_sessions_cannot_update_replacement_or_add_category(self):
+        self.seed('manual', '2026-03-04')
+        for field in ('name', 'category', 'renewal_base', 'frequency'):
+            with self.subTest(field=field):
+                opener = await self.open_settings('edit')
+                selected = self.settings_update(data=self.menu_button(opener, f'editfield_{field}_'))
+                result = await bot.edit_field_selected(selected, self.ctx)
+                self.assertEqual(result, bot.EDIT_FREQ_UNIT if field == 'frequency' else bot.EDIT_GET_NEW_VALUE)
+                handler = bot.edit_new_value_received
+                if field == 'renewal_base':
+                    save = self.settings_update(data=self.menu_button(selected, 'editvalue_today_'))
+                elif field == 'frequency':
+                    unit = self.settings_update(data=self.menu_button(selected, 'editfreq_week_'))
+                    self.assertEqual(await bot.edit_freq_unit_received(unit, self.ctx), bot.EDIT_FREQ_VALUE)
+                    handler = bot.edit_freq_value_received
+                    save = self.settings_update(text='2')
+                else:
+                    save = self.settings_update(text='not the replacement')
+                replacement = self.replace_settings_target()
+                self.assertEqual(await handler(save, self.ctx), bot.ConversationHandler.END)
+                if save.callback_query:
+                    save.callback_query.answer.assert_awaited_once_with(bot.SETTINGS_STALE, show_alert=True)
+                else:
+                    save.message.reply_text.assert_awaited_once_with(bot.SETTINGS_STALE)
+                self.assertEqual(dict(self.row()), replacement)
+        with bot.get_db_connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM categories').fetchone()[0], 0)
+
+    async def test_open_reminder_sessions_cannot_update_replacement(self):
+        self.seed('manual', '2026-03-04')
+        for action in ('toggle_enabled', 'toggle_due_date', 'ask_days'):
+            with self.subTest(action=action):
+                opener = await self.open_settings('remind')
+                choice = self.settings_update(data=self.menu_button(opener, f'remindaction_{action}_'))
+                if action == 'ask_days':
+                    self.assertEqual(await bot.remind_action_handler(choice, self.ctx), bot.REMIND_GET_DAYS)
+                    save = self.settings_update(text='8')
+                    handler = bot.remind_days_received
+                else:
+                    save, handler = choice, bot.remind_action_handler
+                replacement = self.replace_settings_target()
+                self.assertEqual(await handler(save, self.ctx), bot.ConversationHandler.END)
+                if save.callback_query:
+                    save.callback_query.answer.assert_awaited_once_with(bot.SETTINGS_STALE, show_alert=True)
+                else:
+                    save.message.reply_text.assert_awaited_once_with(bot.SETTINGS_STALE)
+                self.assertEqual(dict(self.row()), replacement)
+
+    async def test_current_settings_work_and_inner_buttons_are_bound_to_chat_and_prompt(self):
+        self.seed('manual', '2026-03-04')
+        editor = await self.open_settings('edit')
+        old_choice = self.menu_button(editor, 'editfield_name_')
+        editor = await self.open_settings('edit')
+        different_chat = self.settings_update(data=self.menu_button(editor, 'editfield_name_'), chat=101)
+        different_message = self.settings_update(data=self.menu_button(editor, 'editfield_name_'), message_id=11)
+        for update in (self.settings_update(data=old_choice), different_chat, different_message):
+            self.assertEqual(await bot.edit_field_selected(update, self.ctx), bot.ConversationHandler.END)
+            update.callback_query.answer.assert_awaited_once_with(bot.SETTINGS_STALE, show_alert=True)
+
+        selected = self.settings_update(data=self.menu_button(editor, 'editfield_category_'))
+        self.assertEqual(await bot.edit_field_selected(selected, self.ctx), bot.EDIT_GET_NEW_VALUE)
+        with patch.object(bot, 'show_subscription_view', new_callable=AsyncMock):
+            self.assertEqual(await bot.edit_new_value_received(self.settings_update(text='new category'), self.ctx),
+                             bot.ConversationHandler.END)
+        self.assertEqual(self.row()['category'], 'new category')
+        with bot.get_db_connection() as db:
+            self.assertEqual(db.execute('SELECT name FROM categories').fetchone()[0], 'new category')
+
+        reminder = await self.open_settings('remind')
+        toggle = self.settings_update(data=self.menu_button(reminder, 'remindaction_toggle_enabled_'))
+        self.assertEqual(await bot.remind_action_handler(toggle, self.ctx), bot.REMIND_SELECT_ACTION)
+        self.assertEqual(self.row()['reminders_enabled'], 0)
+        days = self.settings_update(data=self.menu_button(toggle, 'remindaction_ask_days_'))
+        self.assertEqual(await bot.remind_action_handler(days, self.ctx), bot.REMIND_GET_DAYS)
+        with patch.object(bot, 'show_subscription_view', new_callable=AsyncMock):
+            self.assertEqual(await bot.remind_days_received(self.settings_update(text='8'), self.ctx),
+                             bot.ConversationHandler.END)
+        self.assertEqual(self.row()['reminder_days'], 8)
 
     async def test_timezone_and_migration(self):
         with patch.object(bot.datetime, 'datetime', wraps=datetime.datetime) as clock:
