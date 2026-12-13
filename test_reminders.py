@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -23,7 +24,7 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         self.enterContext(patch.object(bot, 'DB_FILE', os.path.join(tmp.name, 'test.db')))
         self.clock = self.enterContext(patch.object(bot, 'reminder_today', return_value=datetime.date(2026, 3, 1)))
-        self.ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        self.ctx = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()), user_data={})
         bot.init_db()
 
     def seed(self, mode, due):
@@ -205,6 +206,59 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
             db.execute('DROP TRIGGER fail_rotation')
         bot.init_db()
         self.assertNotEqual(self.row()['renewal_token'], before['renewal_token'])
+
+    async def assert_stale_delete(self, data, user=42):
+        self.assertIsNotNone(re.fullmatch(bot.BUTTON_PATTERN, data))
+        query = await self.click(data, user=user)
+        query.answer.assert_awaited_once_with(
+            "此删除按钮已失效，请重新打开订阅详情。", show_alert=True)
+        query.edit_message_text.assert_not_awaited()
+
+    async def test_delete_buttons_reject_legacy_and_reused_subscription_id(self):
+        self.seed('manual', '2026-03-04')
+        old = self.row()
+        old_delete = bot.delete_callback('delete', old)
+        opened = await self.click(old_delete)
+        old_confirm = opened.edit_message_text.await_args.kwargs[
+            'reply_markup'].inline_keyboard[0][0].callback_data
+        self.assertEqual(old_confirm, bot.delete_callback('confirmdelete', old))
+
+        with bot.get_db_connection() as db:
+            db.execute("DELETE FROM subscriptions")
+        self.seed('manual', '2026-03-04')
+        replacement = dict(self.row())
+        self.assertEqual(replacement['id'], old['id'])
+        for data in (old_delete, old_confirm, f"delete_{old['id']}", f"confirmdelete_{old['id']}"):
+            with self.subTest(data=data):
+                await self.assert_stale_delete(data)
+                self.assertEqual(dict(self.row()), replacement)
+
+    async def test_current_delete_targets_owner_and_only_works_once(self):
+        self.seed('manual', '2026-03-04')
+        with bot.get_db_connection() as db:
+            db.execute("UPDATE subscriptions SET name = '<sample>', cost = 5, currency = 'USD'")
+        sub = self.row()
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=42),
+                                 effective_message=message, callback_query=None)
+        with patch.object(bot, 'convert_currency', return_value=5):
+            await bot.show_subscription_view(update, self.ctx, sub['id'])
+        markup = message.reply_text.await_args.kwargs['reply_markup']
+        data = next(button.callback_data for row in markup.inline_keyboard
+                    for button in row if button.callback_data.startswith('delete_'))
+        self.assertIsNotNone(re.fullmatch(bot.BUTTON_PATTERN, data))
+        await self.assert_stale_delete(data, user=43)
+        opened = await self.click(data)
+        edited = opened.edit_message_text.await_args.kwargs
+        self.assertIn('&lt;sample&gt;', edited['text'])
+        confirm = edited['reply_markup'].inline_keyboard[0][0].callback_data
+        self.assertLessEqual(len(confirm.encode()), 64)
+        await self.assert_stale_delete(confirm, user=43)
+        self.assertEqual(dict(self.row()), dict(sub))
+        deleted = await self.click(confirm)
+        deleted.answer.assert_awaited_once_with("订阅已删除")
+        self.assertIsNone(self.row())
+        await self.assert_stale_delete(confirm)
 
     async def test_timezone_and_migration(self):
         with patch.object(bot.datetime, 'datetime', wraps=datetime.datetime) as clock:

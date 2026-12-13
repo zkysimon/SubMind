@@ -1162,7 +1162,7 @@ async def show_subscription_view(update: Update, context: CallbackContext, sub_i
         text += f"\n- <b>备注</b>: {escape_html(notes)}"
     keyboard_buttons = [
         [InlineKeyboardButton("✏️ 编辑", callback_data=f'edit_{sub_id}'),
-         InlineKeyboardButton("🗑️ 删除", callback_data=f'delete_{sub_id}')],
+         InlineKeyboardButton("🗑️ 删除", callback_data=delete_callback("delete", sub))],
         [InlineKeyboardButton("🔔 提醒设置", callback_data=f'remind_{sub_id}')]
     ]
     if renewal_type == 'manual':
@@ -1225,10 +1225,77 @@ async def handle_renewal(update, context):
             parse_mode='HTML', reply_markup=None)
 
 
+# Match legacy buttons too so we can explicitly reject them with a useful alert.
+DELETE_BUTTON_PATTERN = r'(?:delete|confirmdelete)_\d+(?:_[A-F0-9]{14})?'
+BUTTON_PATTERN = (
+    r'^(?:view_\d+|renew(?:manual|fromremind)_\d+(?:_\d{4}-\d{2}-\d{2}_[A-F0-9]{14})?|'
+    + DELETE_BUTTON_PATTERN
+    + r'|list_subs_in_category_id_\d+|list_categories|list_all_subs)$'
+)
+
+
+def delete_callback(action, sub):
+    return f"{action}_{sub['id']}_{sub['renewal_token']}"
+
+
+async def handle_subscription_delete(update, context):
+    query = update.callback_query
+    stale = "此删除按钮已失效，请重新打开订阅详情。"
+    parts = query.data.split('_')
+    if len(parts) != 3 or not re.fullmatch(DELETE_BUTTON_PATTERN, query.data):
+        await query.answer(stale, show_alert=True)
+        return
+
+    action, sub_id, token = parts
+    user_id = query.from_user.id
+    condition = "id = ? AND user_id = ? AND renewal_token = ?"
+    params = (sub_id, user_id, token)
+    if action == 'delete':
+        with get_db_connection() as conn:
+            sub = conn.execute("SELECT id, name, renewal_token FROM subscriptions WHERE " + condition,
+                               params).fetchone()
+        if not sub:
+            await query.answer(stale, show_alert=True)
+            return
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ 是的，删除", callback_data=delete_callback("confirmdelete", sub)),
+             InlineKeyboardButton("❌ 取消", callback_data=f'view_{sub_id}')]
+        ])
+        await query.answer()
+        await query.edit_message_text(text=f"确定删除订阅「{escape_html(sub['name'])}」吗？",
+                                      reply_markup=keyboard, parse_mode="HTML")
+        return
+
+    # Match the row and its token in the same statement as the deletion.
+    with get_db_connection() as conn:
+        deleted = conn.execute("DELETE FROM subscriptions WHERE " + condition, params).rowcount
+    if deleted != 1:
+        await query.answer(stale, show_alert=True)
+        return
+    await query.answer("订阅已删除")
+    if 'list_subs_in_category' in context.user_data:
+        category = context.user_data['list_subs_in_category']
+        keyboard = await get_subs_list_keyboard(user_id, category_filter=category)
+        msg_text = f"分类 <b>{escape_html(category)}</b> 下的订阅:"
+        if not keyboard:
+            msg_text = f"分类 <b>{escape_html(category)}</b> 下没有订阅。"
+            keyboard = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("« 返回分类列表", callback_data='list_categories')]])
+        await query.edit_message_text(msg_text, reply_markup=keyboard, parse_mode='HTML')
+    else:
+        keyboard = await get_subs_list_keyboard(user_id)
+        if not keyboard:
+            await query.edit_message_text("您还没有任何订阅。")
+        else:
+            await query.edit_message_text("您的所有订阅:", reply_markup=keyboard)
+
+
 async def button_callback_handler(update: Update, context: CallbackContext):
     query = update.callback_query
     if query.data.startswith(('renewmanual_', 'renewfromremind_')):
         return await handle_renewal(update, context)
+    if query.data.startswith(('delete_', 'confirmdelete_')):
+        return await handle_subscription_delete(update, context)
     await query.answer()
     data = query.data
     user_id = query.from_user.id
@@ -1283,44 +1350,6 @@ async def button_callback_handler(update: Update, context: CallbackContext):
 
     if action == 'view':
         await show_subscription_view(update, context, sub_id)
-
-    elif action == 'delete':
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM subscriptions WHERE id = ? AND user_id = ?", (sub_id, user_id))
-            if not cursor.fetchone():
-                await query.answer("错误：找不到该订阅或无权限。", show_alert=True)
-                return
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ 是的，删除", callback_data=f'confirmdelete_{sub_id}'),
-             InlineKeyboardButton("❌ 取消", callback_data=f'view_{sub_id}')]
-        ])
-        await query.edit_message_text(text="您确定要删除这个订阅吗？", reply_markup=keyboard)
-    elif action == 'confirmdelete':
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM subscriptions WHERE id = ? AND user_id = ?", (sub_id, user_id))
-            deleted = cursor.rowcount
-            conn.commit()
-        if deleted == 0:
-            await query.answer("错误：找不到该订阅或无权限。", show_alert=True)
-            return
-        await query.answer("订阅已删除")
-        if 'list_subs_in_category' in context.user_data:
-            category = context.user_data['list_subs_in_category']
-            keyboard = await get_subs_list_keyboard(user_id, category_filter=category)
-            msg_text = f"分类 <b>{escape_html(category)}</b> 下的订阅:"
-            if not keyboard:
-                msg_text = f"分类 <b>{escape_html(category)}</b> 下没有订阅。"
-                keyboard = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("« 返回分类列表", callback_data='list_categories')]])
-            await query.edit_message_text(msg_text, reply_markup=keyboard, parse_mode='HTML')
-        else:
-            keyboard = await get_subs_list_keyboard(user_id)
-            if not keyboard:
-                await query.edit_message_text("您还没有任何订阅。")
-            else:
-                await query.edit_message_text("您的所有订阅:", reply_markup=keyboard)
 
 
 # --- 【新增】包装函数，用于在会话中处理“返回”按钮 ---
@@ -1986,7 +2015,6 @@ def main():
         fallbacks=[CommandHandler('cancel', cancel)]
     )
 
-    button_pattern = r'^(view_\d+|renew(?:manual|fromremind)_\d+(?:_\d{4}-\d{2}-\d{2}_[A-F0-9]{14})?|delete_\d+|confirmdelete_\d+|list_subs_in_category_id_\d+|list_categories|list_all_subs)$'
 
     application.add_handler(CommandHandler('start', start))
     application.add_handler(CommandHandler('help', help_command))
@@ -2002,7 +2030,7 @@ def main():
     application.add_handler(edit_conv)
     application.add_handler(remind_conv)
     application.add_handler(import_conv)
-    application.add_handler(CallbackQueryHandler(button_callback_handler, pattern=button_pattern))
+    application.add_handler(CallbackQueryHandler(button_callback_handler, pattern=BUTTON_PATTERN))
 
     logger.info(f"{PROJECT_NAME} Bot is starting...")
     application.run_polling()
