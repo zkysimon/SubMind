@@ -1410,8 +1410,17 @@ async def _expired_settings(update, context=None):
     return ConversationHandler.END
 
 
+async def _reject_settings_input(update, context):
+    # END removes PTB's state even when user_data is left intact. Ignore
+    # unrelated callbacks/replies, but end an orphaned conversation.
+    await _expired_settings(update)
+    if context.user_data.get(_settings_key(update)):
+        return None
+    return ConversationHandler.END
+
+
 async def _open_settings(update, context, kind):
-    _clear_settings(update, context)
+    # Replace an active session only after the new entry passes validation.
     query = update.callback_query
     pattern = EDIT_ENTRY if kind == 'edit' else REMIND_ENTRY
     parts = query.data.split('_')
@@ -1434,7 +1443,7 @@ async def _open_settings(update, context, kind):
 async def edit_start(update: Update, context: CallbackContext):
     session = await _open_settings(update, context, 'edit')
     if not session:
-        return ConversationHandler.END
+        return None
     query = update.callback_query
     sub_id = session['params'][0]
     await query.answer()
@@ -1458,7 +1467,7 @@ async def edit_field_selected(update: Update, context: CallbackContext):
     query = update.callback_query
     session, data = _settings_session(update, context, 'edit')
     if not session:
-        return await _expired_settings(update)
+        return await _reject_settings_input(update, context)
     await query.answer()
     field_to_edit = data.partition('_')[2]
     session['field'] = field_to_edit
@@ -1504,7 +1513,7 @@ async def edit_freq_unit_received(update: Update, context: CallbackContext):
     query = update.callback_query
     session, data = _settings_session(update, context, 'edit')
     if not session:
-        return await _expired_settings(update)
+        return await _reject_settings_input(update, context)
     await query.answer()
     unit = data.partition('editfreq_')[2]
     if unit not in VALID_FREQ_UNITS:
@@ -1517,7 +1526,10 @@ async def edit_freq_unit_received(update: Update, context: CallbackContext):
 
 async def edit_freq_value_received(update: Update, context: CallbackContext):
     session, _ = _settings_session(update, context, 'edit')
-    if not session or session.get('unit') not in VALID_FREQ_UNITS:
+    if not session:
+        return await _reject_settings_input(update, context)
+    if session.get('unit') not in VALID_FREQ_UNITS:
+        _clear_settings(update, context)
         return await _expired_settings(update)
     try:
         value = int(update.message.text)
@@ -1541,7 +1553,7 @@ async def edit_freq_value_received(update: Update, context: CallbackContext):
 async def edit_new_value_received(update: Update, context: CallbackContext):
     session, data = _settings_session(update, context, 'edit')
     if not session:
-        return await _expired_settings(update)
+        return await _reject_settings_input(update, context)
     field = session.get('field')
     db_field = EDITABLE_SUB_FIELDS.get(field)
     if not db_field or not db_field.isidentifier():
@@ -1678,7 +1690,7 @@ async def _display_reminder_settings(query: CallbackQuery, session):
 async def remind_settings_start(update: Update, context: CallbackContext):
     session = await _open_settings(update, context, 'remind')
     if not session:
-        return ConversationHandler.END
+        return None
     query = update.callback_query
     await query.answer()
     if not await _display_reminder_settings(query, session):
@@ -1690,7 +1702,7 @@ async def remind_settings_start(update: Update, context: CallbackContext):
 async def remind_action_handler(update: Update, context: CallbackContext):
     session, data = _settings_session(update, context, 'remind')
     if not session:
-        return await _expired_settings(update)
+        return await _reject_settings_input(update, context)
     query = update.callback_query
     action = data.partition('remindaction_')[2]
 
@@ -1719,7 +1731,7 @@ async def remind_action_handler(update: Update, context: CallbackContext):
 async def remind_days_received(update: Update, context: CallbackContext):
     session, _ = _settings_session(update, context, 'remind')
     if not session:
-        return await _expired_settings(update)
+        return await _reject_settings_input(update, context)
     try:
         days = int(update.message.text)
         if not 0 <= days <= 2**63 - 1:

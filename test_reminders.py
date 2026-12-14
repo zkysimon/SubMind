@@ -306,7 +306,7 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
             ):
                 with self.subTest(kind=kind, user=user, data=data):
                     update = self.settings_update(data=data, user=user)
-                    self.assertEqual(await handler(update, self.ctx), bot.ConversationHandler.END)
+                    self.assertIsNone(await handler(update, self.ctx))
                     update.callback_query.answer.assert_awaited_once_with(bot.SETTINGS_STALE, show_alert=True)
                     update.callback_query.edit_message_text.assert_not_awaited()
         self.assertEqual(dict(self.row()), replacement)
@@ -367,7 +367,8 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
         different_chat = self.settings_update(data=self.menu_button(editor, 'editfield_name_'), chat=101)
         different_message = self.settings_update(data=self.menu_button(editor, 'editfield_name_'), message_id=11)
         for update in (self.settings_update(data=old_choice), different_chat, different_message):
-            self.assertEqual(await bot.edit_field_selected(update, self.ctx), bot.ConversationHandler.END)
+            expected = bot.ConversationHandler.END if update is different_chat else None
+            self.assertEqual(await bot.edit_field_selected(update, self.ctx), expected)
             update.callback_query.answer.assert_awaited_once_with(bot.SETTINGS_STALE, show_alert=True)
 
         selected = self.settings_update(data=self.menu_button(editor, 'editfield_category_'))
@@ -389,6 +390,74 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await bot.remind_days_received(self.settings_update(text='8'), self.ctx),
                              bot.ConversationHandler.END)
         self.assertEqual(self.row()['reminder_days'], 8)
+
+    async def test_stale_input_preserves_real_conversation_dispatch(self):
+        from telegram import CallbackQuery, Chat, Message, Update, User
+
+        self.seed('manual', '2026-03-04')
+        old = self.row()
+        current = self.replace_settings_target()
+        # Capture production registration without starting polling or any network I/O.
+        with patch.object(bot, 'TELEGRAM_TOKEN', '123:fake'), patch.object(bot, 'Application') as factory:
+            app = factory.builder.return_value.token.return_value.build.return_value
+            bot.main()
+            conv = next(call.args[0] for call in app.add_handler.call_args_list
+                        if isinstance(call.args[0], bot.ConversationHandler)
+                        and call.args[0].entry_points[0].callback is bot.edit_start)
+
+        actor = User(42, 'test', False)
+        chat = Chat(100, 'private')
+        now = datetime.datetime.now(datetime.timezone.utc)
+        edit = self.enterContext(patch.object(CallbackQuery, 'edit_message_text', new_callable=AsyncMock))
+        answer = self.enterContext(patch.object(CallbackQuery, 'answer', new_callable=AsyncMock))
+        reply = self.enterContext(patch.object(Message, 'reply_text', new_callable=AsyncMock))
+        self.enterContext(patch.object(bot, 'show_subscription_view', new_callable=AsyncMock))
+
+        async def dispatch(data=None, text=None, mid=10, reply_to=None):
+            msg = Message(mid, now, chat, from_user=actor, text=text, reply_to_message=reply_to)
+            if data:
+                query = CallbackQuery('q', actor, 'chat', message=msg, data=data)
+                update = Update(1, callback_query=query)
+            else:
+                update = Update(1, message=msg)
+            check = conv.check_update(update)
+            self.assertIsNotNone(check, (data, text))
+            await conv.handle_update(update, app, check, self.ctx)
+
+        def button(prefix):
+            markup = edit.await_args.kwargs['reply_markup']
+            return next(b.callback_data for row in markup.inline_keyboard for b in row
+                        if b.callback_data.startswith(prefix))
+
+        entry = bot.subscription_action_callback('edit', current)
+        await dispatch(entry)
+        stale = button('editfield_name_')
+        await dispatch(entry)
+        valid = button('editfield_name_')
+        for data in (stale, 'edit_1', bot.subscription_action_callback('remind', old)):
+            await dispatch(data)
+            answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
+        await dispatch(valid)
+        await dispatch(text='ignored', reply_to=Message(9, now, chat))
+        reply.assert_awaited_with(bot.SETTINGS_STALE)
+        self.assertEqual(self.row()['name'], 'sample')
+        await dispatch(text='renamed')
+        self.assertEqual(self.row()['name'], 'renamed')
+        self.assertFalse(self.ctx.user_data)
+
+        await dispatch(bot.subscription_action_callback('remind', self.row()))
+        toggle = button('remindaction_toggle_enabled_')
+        await dispatch(toggle, mid=9)
+        answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
+        self.assertEqual(self.row()['reminders_enabled'], 1)
+        await dispatch(toggle)
+        self.assertEqual(self.row()['reminders_enabled'], 0)
+        replacement = self.replace_settings_target()
+        await dispatch(toggle)
+        self.assertFalse(self.ctx.user_data)
+        self.assertEqual(dict(self.row()), replacement)
+        query = CallbackQuery('q', actor, 'chat', message=Message(10, now, chat), data=toggle)
+        self.assertIsNone(conv.check_update(Update(2, callback_query=query)))
 
     async def test_timezone_and_migration(self):
         with patch.object(bot.datetime, 'datetime', wraps=datetime.datetime) as clock:
