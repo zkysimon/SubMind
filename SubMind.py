@@ -1127,14 +1127,19 @@ async def list_categories(update: Update, context: CallbackContext):
         await update.message.reply_text("请选择一个分类:", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
-async def show_subscription_view(update: Update, context: CallbackContext, sub_id: int):
+async def show_subscription_view(update: Update, context: CallbackContext, sub_id: int, *, renewal_token=None):
     user_id = update.effective_user.id
     with get_db_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM subscriptions WHERE id = ? AND user_id = ?", (sub_id, user_id))
+        condition = "id = ? AND user_id = ?"
+        params = (sub_id, user_id)
+        if renewal_token is not None:
+            condition += " AND renewal_token = ?"
+            params += (renewal_token,)
+        cursor.execute("SELECT * FROM subscriptions WHERE " + condition, params)
         sub = cursor.fetchone()
     if not sub:
-        logger.error(f"Subscription with id {sub_id} not found for user {user_id}")
+        logger.info("Subscription %s not found or expired for user %s", sub_id, user_id)
         if update.effective_message:
             await update.effective_message.reply_text("错误：找不到该订阅。")
         return
@@ -1353,24 +1358,13 @@ async def button_callback_handler(update: Update, context: CallbackContext):
         await show_subscription_view(update, context, sub_id)
 
 
-# --- 【新增】包装函数，用于在会话中处理“返回”按钮 ---
-async def fallback_view_button(update: Update, context: CallbackContext):
-    """
-    在会话的 fallback 中调用，处理 view_... 按钮的点击。
-    它会先显示订阅详情，然后明确地结束当前会话。
-    """
-    _clear_settings(update, context)
-    # 先执行通用的按钮处理逻辑来显示界面
-    await button_callback_handler(update, context)
-    # 然后返回 END，以确保当前会话（如编辑、提醒设置）被正确终止
-    return ConversationHandler.END
-
-
 # --- Edit / Reminder Settings Conversations ---
 SETTINGS_STALE = "此设置已失效，请重新打开订阅详情。"
 SETTINGS_ROW = "id = ? AND user_id = ? AND renewal_token = ?"
 EDIT_ENTRY = r'^edit_\d+(?:_[A-F0-9]{14})?$'
 REMIND_ENTRY = r'^remind_\d+(?:_[A-F0-9]{14})?$'
+SETTINGS_BACK = r'^settingsback_[0-9a-f]{12}$'
+SETTINGS_CALLBACKS = r'^(?:settingsback|editfield|editvalue|editfreq|remindaction)_'
 
 
 def _settings_key(update):
@@ -1384,7 +1378,7 @@ def _clear_settings(update, context):
 
 def _settings_session(update, context, kind):
     session = context.user_data.get(_settings_key(update))
-    if not session or session['kind'] != kind or session['params'][1] != update.effective_user.id:
+    if not session or (kind is not None and session['kind'] != kind) or session['params'][1] != update.effective_user.id:
         return None, None
     query = update.callback_query
     if query:
@@ -1400,6 +1394,53 @@ def _settings_session(update, context, kind):
 
 def _settings_button(data, session):
     return f"{data}_{session['nonce']}"
+
+
+async def _settings_prompt(query, session, text, keyboard=(), **kwargs):
+    # The same Telegram message ID is reused across screens. Bind the whole
+    # displayed keyboard (including navigation) to this particular screen.
+    nonce = secrets.token_hex(6)
+    rendered = dict(session, nonce=nonce)
+    rows = [
+        [InlineKeyboardButton(label, callback_data=_settings_button(action, rendered))
+         for label, action in row]
+        for row in keyboard
+    ]
+    rows.append([InlineKeyboardButton("« 返回详情", callback_data=_settings_button('settingsback', rendered))])
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows), **kwargs)
+    session['nonce'] = nonce
+
+
+async def settings_back(update, context):
+    session, action = _settings_session(update, context, None)
+    if not session or action != 'settingsback':
+        return await _reject_settings_input(update, context)
+    await update.callback_query.answer()
+    await show_subscription_view(update, context, int(session['params'][0]),
+                                 renewal_token=session['params'][2])
+    _clear_settings(update, context)
+    return ConversationHandler.END
+
+
+async def settings_cancel(update, context):
+    _clear_settings(update, context)
+    await update.message.reply_text('操作已取消。')
+    return ConversationHandler.END
+
+
+async def settings_other_navigation(update, context):
+    active = context.user_data.get(_settings_key(update))
+    message = update.effective_message
+    if active and (not message or message.message_id == active['message_id']):
+        return await _reject_settings_input(update, context)
+    # Another message can still open its own details. It cannot leave this conversation.
+    await button_callback_handler(update, context)
+    return None
+
+
+async def settings_busy(update, context):
+    await update.callback_query.answer("请先完成当前设置，或发送 /cancel 退出。", show_alert=True)
+    return None
 
 
 async def _expired_settings(update, context=None):
@@ -1420,7 +1461,7 @@ async def _reject_settings_input(update, context):
 
 
 async def _open_settings(update, context, kind):
-    # Replace an active session only after the new entry passes validation.
+    # Only open through detail entries accepted by the conversation router.
     query = update.callback_query
     pattern = EDIT_ENTRY if kind == 'edit' else REMIND_ENTRY
     parts = query.data.split('_')
@@ -1434,10 +1475,7 @@ async def _open_settings(update, context, kind):
     if not exists:
         await _expired_settings(update)
         return None
-    session = {'kind': kind, 'params': params, 'message_id': update.effective_message.message_id,
-               'nonce': secrets.token_hex(6)}
-    context.user_data[_settings_key(update)] = session
-    return session
+    return {'kind': kind, 'params': params, 'message_id': update.effective_message.message_id}
 
 
 async def edit_start(update: Update, context: CallbackContext):
@@ -1445,21 +1483,16 @@ async def edit_start(update: Update, context: CallbackContext):
     if not session:
         return None
     query = update.callback_query
-    sub_id = session['params'][0]
     await query.answer()
     keyboard = [
-        [InlineKeyboardButton("名称", callback_data=_settings_button('editfield_name', session)),
-         InlineKeyboardButton("费用", callback_data=_settings_button('editfield_cost', session))],
-        [InlineKeyboardButton("货币", callback_data=_settings_button('editfield_currency', session)),
-         InlineKeyboardButton("类别", callback_data=_settings_button('editfield_category', session))],
-        [InlineKeyboardButton("下次付款日", callback_data=_settings_button('editfield_next_due', session)),
-         InlineKeyboardButton("周期", callback_data=_settings_button('editfield_frequency', session))],
-        [InlineKeyboardButton("续费方式", callback_data=_settings_button('editfield_renewal_type', session)),
-         InlineKeyboardButton("续订起算", callback_data=_settings_button('editfield_renewal_base', session))],
-        [InlineKeyboardButton("📝 备注", callback_data=_settings_button('editfield_notes', session)),
-         InlineKeyboardButton("« 返回详情", callback_data=f'view_{sub_id}')]
+        [("名称", 'editfield_name'), ("费用", 'editfield_cost')],
+        [("货币", 'editfield_currency'), ("类别", 'editfield_category')],
+        [("下次付款日", 'editfield_next_due'), ("周期", 'editfield_frequency')],
+        [("续费方式", 'editfield_renewal_type'), ("续订起算", 'editfield_renewal_base')],
+        [("📝 备注", 'editfield_notes')],
     ]
-    await query.edit_message_text("请选择您想编辑的字段：", reply_markup=InlineKeyboardMarkup(keyboard))
+    await _settings_prompt(query, session, "请选择您想编辑的字段：", keyboard)
+    context.user_data[_settings_key(update)] = session
     return EDIT_SELECT_FIELD
 
 
@@ -1468,45 +1501,34 @@ async def edit_field_selected(update: Update, context: CallbackContext):
     session, data = _settings_session(update, context, 'edit')
     if not session:
         return await _reject_settings_input(update, context)
-    await query.answer()
     field_to_edit = data.partition('_')[2]
-    session['field'] = field_to_edit
-    if field_to_edit == 'renewal_type':
-        keyboard = [
-            [InlineKeyboardButton("自动续费", callback_data=_settings_button('editvalue_auto', session)),
-             InlineKeyboardButton("手动续费", callback_data=_settings_button('editvalue_manual', session))]
-        ]
-        await query.edit_message_text("请选择新的续费方式:", reply_markup=InlineKeyboardMarkup(keyboard))
-        return EDIT_GET_NEW_VALUE
-    if field_to_edit == 'renewal_base':
-        keyboard = [
-            [InlineKeyboardButton("从续费日起算", callback_data=_settings_button('editvalue_today', session)),
-             InlineKeyboardButton("从到期日顺延", callback_data=_settings_button('editvalue_due_date', session))]
-        ]
-        await query.edit_message_text(
+    field_map = {'name': '名称', 'cost': '费用', 'currency': '货币', 'category': '类别',
+                 'next_due': '下次付款日', 'notes': '备注'}
+    choices = {
+        'renewal_type': ("请选择新的续费方式:", [[("自动续费", 'editvalue_auto'), ("手动续费", 'editvalue_manual')]]),
+        'renewal_base': (
             "请选择新的续订日期起算方式：\n\n"
             "- <b>从续费日起算</b>：以点击续费当天为起点重新计算\n"
             "- <b>从到期日顺延</b>：以上一周期到期日为起点顺延（提前续费不损失天数）",
-            reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='HTML')
-        return EDIT_GET_NEW_VALUE
-    if field_to_edit == 'frequency':
-        keyboard = [
-            [InlineKeyboardButton("天", callback_data=_settings_button('editfreq_day', session)),
-             InlineKeyboardButton("周", callback_data=_settings_button('editfreq_week', session))],
-            [InlineKeyboardButton("月", callback_data=_settings_button('editfreq_month', session)),
-             InlineKeyboardButton("年", callback_data=_settings_button('editfreq_year', session))]
-        ]
-        await query.edit_message_text("请选择新的周期<b>单位</b>", reply_markup=InlineKeyboardMarkup(keyboard),
-                                      parse_mode='HTML')
-        return EDIT_FREQ_UNIT
-    else:
-        field_map = {'name': '名称', 'cost': '费用', 'currency': '货币', 'category': '类别', 'next_due': '下次付款日',
-                     'notes': '备注'}
-        prompt = f"好的，请输入新的 <b>{field_map.get(field_to_edit, field_to_edit)}</b> 值："
+            [[("从续费日起算", 'editvalue_today'), ("从到期日顺延", 'editvalue_due_date')]],
+        ),
+        'frequency': ("请选择新的周期<b>单位</b>",
+                      [[("天", 'editfreq_day'), ("周", 'editfreq_week'),
+                        ("月", 'editfreq_month'), ("年", 'editfreq_year')]]),
+    }
+    if field_to_edit in choices:
+        prompt, keyboard = choices[field_to_edit]
+    elif field_to_edit in field_map:
+        prompt = f"好的，请输入新的 <b>{field_map[field_to_edit]}</b> 值："
         if field_to_edit == 'notes':
             prompt += "\n（如需清空备注，请输入 /empty ）"
-        await query.edit_message_text(prompt, parse_mode='HTML')
-        return EDIT_GET_NEW_VALUE
+        keyboard = []
+    else:
+        return await _reject_settings_input(update, context)
+    await query.answer()
+    await _settings_prompt(query, session, prompt, keyboard, parse_mode='HTML')
+    session['field'] = field_to_edit
+    return EDIT_FREQ_UNIT if field_to_edit == 'frequency' else EDIT_GET_NEW_VALUE
 
 
 async def edit_freq_unit_received(update: Update, context: CallbackContext):
@@ -1514,13 +1536,12 @@ async def edit_freq_unit_received(update: Update, context: CallbackContext):
     session, data = _settings_session(update, context, 'edit')
     if not session:
         return await _reject_settings_input(update, context)
-    await query.answer()
     unit = data.partition('editfreq_')[2]
     if unit not in VALID_FREQ_UNITS:
-        await query.edit_message_text("错误：无效的周期单位，请重试。")
-        return ConversationHandler.END
+        return await _reject_settings_input(update, context)
+    await query.answer()
+    await _settings_prompt(query, session, "好的，现在请输入新的周期<b>数量</b>。", parse_mode='HTML')
     session['unit'] = unit
-    await query.edit_message_text("好的，现在请输入新的周期<b>数量</b>。", parse_mode='HTML')
     return EDIT_FREQ_VALUE
 
 
@@ -1557,10 +1578,8 @@ async def edit_new_value_received(update: Update, context: CallbackContext):
     field = session.get('field')
     db_field = EDITABLE_SUB_FIELDS.get(field)
     if not db_field or not db_field.isidentifier():
-        if update.effective_message:
-            await update.effective_message.reply_text("错误：不允许编辑该字段。")
-        logger.warning(f"Blocked unsafe field update attempt: {field}")
-        return ConversationHandler.END
+        _clear_settings(update, context)
+        return await _expired_settings(update)
 
     query, new_value = update.callback_query, ""
     message_to_reply = update.effective_message
@@ -1569,6 +1588,9 @@ async def edit_new_value_received(update: Update, context: CallbackContext):
         new_value = None
     elif query:
         new_value = data.partition('_')[2]
+        allowed = {'renewal_type': VALID_RENEWAL_TYPES, 'renewal_base': VALID_RENEWAL_BASES}
+        if new_value not in allowed.get(field, ()):
+            return await _reject_settings_input(update, context)
     elif update.message:
         new_value = update.message.text
     else:
@@ -1670,20 +1692,18 @@ async def _display_reminder_settings(query: CallbackQuery, session):
     if not sub:
         await query.edit_message_text(SETTINGS_STALE)
         return False
-    sub_id = session['params'][0]
     enabled_text = "❌ 关闭提醒" if sub['reminders_enabled'] else "✅ 开启提醒"
     due_date_text = "❌ 关闭到期日提醒" if sub['reminder_on_due_date'] else "✅ 开启到期日提醒"
     keyboard = [
-        [InlineKeyboardButton(enabled_text, callback_data=_settings_button('remindaction_toggle_enabled', session))],
-        [InlineKeyboardButton(due_date_text, callback_data=_settings_button('remindaction_toggle_due_date', session))]
+        [(enabled_text, 'remindaction_toggle_enabled')],
+        [(due_date_text, 'remindaction_toggle_due_date')]
     ]
     safe_name = escape_html(sub['name'])
     current_status = f"<b>🔔 提醒设置: {safe_name}</b>\n\n"
     if sub['renewal_type'] == 'manual':
         current_status += f"当前提前提醒: <b>{sub['reminder_days']}天</b>\n"
-        keyboard.append([InlineKeyboardButton("⚙️ 更改提前天数", callback_data=_settings_button('remindaction_ask_days', session))])
-    keyboard.append([InlineKeyboardButton("« 返回详情", callback_data=f'view_{sub_id}')])
-    await query.edit_message_text(current_status, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='HTML')
+        keyboard.append([("⚙️ 更改提前天数", 'remindaction_ask_days')])
+    await _settings_prompt(query, session, current_status, keyboard, parse_mode='HTML')
     return True
 
 
@@ -1694,8 +1714,8 @@ async def remind_settings_start(update: Update, context: CallbackContext):
     query = update.callback_query
     await query.answer()
     if not await _display_reminder_settings(query, session):
-        _clear_settings(update, context)
         return ConversationHandler.END
+    context.user_data[_settings_key(update)] = session
     return REMIND_SELECT_ACTION
 
 
@@ -1708,12 +1728,12 @@ async def remind_action_handler(update: Update, context: CallbackContext):
 
     if action == 'ask_days':
         await query.answer()
-        await query.edit_message_text("请输入您想提前几天收到提醒？（输入0则不提前提醒）")
+        await _settings_prompt(query, session, "请输入您想提前几天收到提醒？（输入0则不提前提醒）")
         return REMIND_GET_DAYS
 
     field = {'toggle_enabled': 'reminders_enabled', 'toggle_due_date': 'reminder_on_due_date'}.get(action)
     if not field:
-        return await _expired_settings(update)
+        return await _reject_settings_input(update, context)
     with get_db_connection() as conn:
         updated = conn.execute(
             f"UPDATE subscriptions SET {field} = CASE WHEN {field} THEN 0 ELSE 1 END WHERE " +
@@ -2002,10 +2022,13 @@ def main():
             REMIND_GET_DAYS: [MessageHandler(filters.TEXT & ~filters.COMMAND, remind_days_received)],
         },
         fallbacks=[
-            CommandHandler('cancel', cancel),
-            CallbackQueryHandler(fallback_view_button, pattern=r'^view_\d+$'),
+            CommandHandler('cancel', settings_cancel),
+            CallbackQueryHandler(settings_back, pattern=SETTINGS_BACK),
+            CallbackQueryHandler(settings_busy, pattern=f'(?:{EDIT_ENTRY}|{REMIND_ENTRY})'),
+            CallbackQueryHandler(_reject_settings_input, pattern=SETTINGS_CALLBACKS),
+            CallbackQueryHandler(settings_other_navigation, pattern=BUTTON_PATTERN),
         ],
-        allow_reentry=True,
+        allow_reentry=False,
         per_message=False,
     )
 
@@ -2027,13 +2050,12 @@ def main():
     application.add_handler(CommandHandler('export', export_command))
     application.add_handler(CommandHandler('update', update_bot))
 
-    application.add_handler(add_conv)
     application.add_handler(settings_conv)
+    application.add_handler(add_conv)
     application.add_handler(import_conv)
     application.add_handler(CommandHandler('cancel', cancel))
     application.add_handler(CallbackQueryHandler(button_callback_handler, pattern=BUTTON_PATTERN))
-    application.add_handler(CallbackQueryHandler(_expired_settings,
-                                                 pattern=r'^(?:editfield|editvalue|editfreq|remindaction)_'))
+    application.add_handler(CallbackQueryHandler(_expired_settings, pattern=SETTINGS_CALLBACKS))
 
     logger.info(f"{PROJECT_NAME} Bot is starting...")
     application.run_polling()

@@ -363,6 +363,7 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
         self.seed('manual', '2026-03-04')
         editor = await self.open_settings('edit')
         old_choice = self.menu_button(editor, 'editfield_name_')
+        # Re-rendering the prompt must rotate its screen nonce.
         editor = await self.open_settings('edit')
         different_chat = self.settings_update(data=self.menu_button(editor, 'editfield_name_'), chat=101)
         different_message = self.settings_update(data=self.menu_button(editor, 'editfield_name_'), message_id=11)
@@ -391,53 +392,75 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
                              bot.ConversationHandler.END)
         self.assertEqual(self.row()['reminder_days'], 8)
 
-    async def test_stale_input_preserves_real_conversation_dispatch(self):
-        from telegram import CallbackQuery, Chat, Message, Update, User
+    async def test_settings_state_machine_rejects_stale_navigation_and_keeps_valid_exits(self):
+        from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User
 
         self.seed('manual', '2026-03-04')
-        old = self.row()
         current = self.replace_settings_target()
-        # Capture production registration without starting polling or any network I/O.
         with patch.object(bot, 'TELEGRAM_TOKEN', '123:fake'), patch.object(bot, 'Application') as factory:
             app = factory.builder.return_value.token.return_value.build.return_value
             bot.main()
-            conv = next(call.args[0] for call in app.add_handler.call_args_list
-                        if isinstance(call.args[0], bot.ConversationHandler)
-                        and call.args[0].entry_points[0].callback is bot.edit_start)
+            handlers = [call.args[0] for call in app.add_handler.call_args_list]
 
+        conv = next(handler for handler in handlers if isinstance(handler, bot.ConversationHandler)
+                    and handler.entry_points[0].callback is bot.edit_start)
         actor = User(42, 'test', False)
         chat = Chat(100, 'private')
         now = datetime.datetime.now(datetime.timezone.utc)
         edit = self.enterContext(patch.object(CallbackQuery, 'edit_message_text', new_callable=AsyncMock))
         answer = self.enterContext(patch.object(CallbackQuery, 'answer', new_callable=AsyncMock))
         reply = self.enterContext(patch.object(Message, 'reply_text', new_callable=AsyncMock))
-        self.enterContext(patch.object(bot, 'show_subscription_view', new_callable=AsyncMock))
+        view = self.enterContext(patch.object(bot, 'show_subscription_view', new_callable=AsyncMock))
 
         async def dispatch(data=None, text=None, mid=10, reply_to=None):
-            msg = Message(mid, now, chat, from_user=actor, text=text, reply_to_message=reply_to)
+            entities = [MessageEntity('bot_command', 0, len(text))] if text and text.startswith('/') else None
+            msg = Message(mid, now, chat, from_user=actor, text=text, reply_to_message=reply_to, entities=entities)
+            msg.set_bot(SimpleNamespace(username='SubMindTestBot'))
             if data:
                 query = CallbackQuery('q', actor, 'chat', message=msg, data=data)
                 update = Update(1, callback_query=query)
             else:
                 update = Update(1, message=msg)
-            check = conv.check_update(update)
-            self.assertIsNotNone(check, (data, text))
-            await conv.handle_update(update, app, check, self.ctx)
+            for handler in handlers:
+                check = handler.check_update(update)
+                if check is not None and check is not False:
+                    await handler.handle_update(update, app, check, self.ctx)
+                    return
+            self.fail(f"Unrouted update: {data!r}, {text!r}")
 
         def button(prefix):
             markup = edit.await_args.kwargs['reply_markup']
-            return next(b.callback_data for row in markup.inline_keyboard for b in row
-                        if b.callback_data.startswith(prefix))
+            options = [b.callback_data for row in markup.inline_keyboard for b in row]
+            self.assertTrue(all(len(value.encode()) <= 64 for value in options))
+            return next(value for value in options if value.startswith(prefix))
 
         entry = bot.subscription_action_callback('edit', current)
         await dispatch(entry)
-        stale = button('editfield_name_')
+        initial_back = button('settingsback_')
+        initial_field = button('editfield_name_')
+        await dispatch(initial_back)
+        view.assert_awaited_once()
+        self.assertFalse(self.ctx.user_data)
+        await dispatch(initial_back)
+        answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
+        self.assertEqual(view.await_count, 1)
+
         await dispatch(entry)
         valid = button('editfield_name_')
-        for data in (stale, 'edit_1', bot.subscription_action_callback('remind', old)):
-            await dispatch(data)
+        for data, mid in ((initial_field, 10), (initial_back, 10), ('view_1', 10),
+                          ('list_all_subs', 10), (button('settingsback_'), 9)):
+            await dispatch(data, mid=mid)
             answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
+        # Still-valid entry buttons cannot silently replace a live edit.
+        await dispatch(entry, mid=9)
+        self.assertIn('/cancel', answer.await_args.args[0])
+        await dispatch('view_1', mid=9)
+        self.assertEqual(view.await_count, 2)
+
+        old_screen_back = button('settingsback_')
         await dispatch(valid)
+        await dispatch(old_screen_back)
+        answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
         await dispatch(text='ignored', reply_to=Message(9, now, chat))
         reply.assert_awaited_with(bot.SETTINGS_STALE)
         self.assertEqual(self.row()['name'], 'sample')
@@ -446,18 +469,56 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ctx.user_data)
 
         await dispatch(bot.subscription_action_callback('remind', self.row()))
+        old_reminder_back = button('settingsback_')
         toggle = button('remindaction_toggle_enabled_')
         await dispatch(toggle, mid=9)
         answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
         self.assertEqual(self.row()['reminders_enabled'], 1)
         await dispatch(toggle)
         self.assertEqual(self.row()['reminders_enabled'], 0)
+        await dispatch(toggle)
+        await dispatch(old_reminder_back)
+        answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
+        self.assertEqual(self.row()['reminders_enabled'], 0)
+        await dispatch(button('remindaction_ask_days_'))
+        await dispatch(button('settingsback_'))
+        self.assertFalse(self.ctx.user_data)
+
+        await dispatch(bot.subscription_action_callback('edit', self.row()))
+        await dispatch(text='/cancel')
+        reply.assert_awaited_with('操作已取消。')
+        self.assertFalse(self.ctx.user_data)
+
+        await dispatch(bot.subscription_action_callback('remind', self.row()))
+        toggle = button('remindaction_toggle_enabled_')
         replacement = self.replace_settings_target()
         await dispatch(toggle)
         self.assertFalse(self.ctx.user_data)
         self.assertEqual(dict(self.row()), replacement)
-        query = CallbackQuery('q', actor, 'chat', message=Message(10, now, chat), data=toggle)
-        self.assertIsNone(conv.check_update(Update(2, callback_query=query)))
+        await dispatch(toggle)
+        answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
+
+    async def test_failed_prompt_does_not_leave_orphaned_session(self):
+        self.seed('manual', '2026-03-04')
+        for kind, handler in (('edit', bot.edit_start), ('remind', bot.remind_settings_start)):
+            update = self.settings_update(data=bot.subscription_action_callback(kind, self.row()))
+            update.callback_query.edit_message_text.side_effect = bot.TelegramError('mock failed edit')
+            with self.assertRaises(bot.TelegramError):
+                await handler(update, self.ctx)
+            self.assertFalse(self.ctx.user_data)
+
+    async def test_current_back_never_opens_a_recycled_subscription(self):
+        self.seed('manual', '2026-03-04')
+        editor = await self.open_settings('edit')
+        back = self.settings_update(data=self.menu_button(editor, 'settingsback_'))
+        replacement = self.replace_settings_target()
+        with patch.object(bot, 'convert_currency') as convert:
+            self.assertEqual(await bot.settings_back(back, self.ctx), bot.ConversationHandler.END)
+            convert.assert_not_called()
+        back.callback_query.edit_message_text.assert_not_awaited()
+        back.effective_message.reply_text.assert_awaited_once_with("错误：找不到该订阅。")
+        self.assertFalse(self.ctx.user_data)
+        self.assertEqual(dict(self.row()), replacement)
 
     async def test_timezone_and_migration(self):
         with patch.object(bot.datetime, 'datetime', wraps=datetime.datetime) as clock:
