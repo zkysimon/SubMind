@@ -17,7 +17,7 @@ import matplotlib.font_manager as fm
 import re
 from dotenv import load_dotenv
 from dateutil.relativedelta import relativedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, CallbackQuery
+from telegram import ForceReply, Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, CallbackQuery
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters,
     CallbackContext, CallbackQueryHandler, ConversationHandler
@@ -1387,7 +1387,9 @@ def _settings_session(update, context, kind):
             return None, None
         return session, query.data.rsplit('_', 1)[0]
     reply = getattr(update.effective_message, 'reply_to_message', None)
-    if reply and reply.message_id != session['message_id']:
+    # An edited keyboard retains its message ID. Only the fresh, immutable
+    # ForceReply prompt can identify which field this text was intended for.
+    if not reply or not session.get('reply_id') or reply.message_id != session['reply_id']:
         return None, None
     return session, None
 
@@ -1409,6 +1411,16 @@ async def _settings_prompt(query, session, text, keyboard=(), **kwargs):
     rows.append([InlineKeyboardButton("« 返回详情", callback_data=_settings_button('settingsback', rendered))])
     await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows), **kwargs)
     session['nonce'] = nonce
+
+
+async def _settings_text_prompt(query, session, text):
+    # Send first: a failed send must leave the current menu and nonce usable.
+    # Never bind the new ID until the Back button was rendered successfully.
+    prompt = await query.message.reply_text(
+        text + "\n请直接回复这条消息。", parse_mode='HTML', reply_markup=ForceReply()
+    )
+    await _settings_prompt(query, session, "请回复刚发出的输入提示，或返回详情。")
+    session['reply_id'] = prompt.message_id
 
 
 async def settings_back(update, context):
@@ -1454,6 +1466,9 @@ async def _expired_settings(update, context=None):
 async def _reject_settings_input(update, context):
     # END removes PTB's state even when user_data is left intact. Ignore
     # unrelated callbacks/replies, but end an orphaned conversation.
+    if not update.callback_query and context.user_data.get(_settings_key(update)):
+        await update.effective_message.reply_text("请回复当前的输入提示，或用 /cancel 取消。")
+        return None
     await _expired_settings(update)
     if context.user_data.get(_settings_key(update)):
         return None
@@ -1526,7 +1541,10 @@ async def edit_field_selected(update: Update, context: CallbackContext):
     else:
         return await _reject_settings_input(update, context)
     await query.answer()
-    await _settings_prompt(query, session, prompt, keyboard, parse_mode='HTML')
+    if keyboard:
+        await _settings_prompt(query, session, prompt, keyboard, parse_mode='HTML')
+    else:
+        await _settings_text_prompt(query, session, prompt)
     session['field'] = field_to_edit
     return EDIT_FREQ_UNIT if field_to_edit == 'frequency' else EDIT_GET_NEW_VALUE
 
@@ -1540,7 +1558,7 @@ async def edit_freq_unit_received(update: Update, context: CallbackContext):
     if unit not in VALID_FREQ_UNITS:
         return await _reject_settings_input(update, context)
     await query.answer()
-    await _settings_prompt(query, session, "好的，现在请输入新的周期<b>数量</b>。", parse_mode='HTML')
+    await _settings_text_prompt(query, session, "好的，现在请输入新的周期<b>数量</b>。")
     session['unit'] = unit
     return EDIT_FREQ_VALUE
 
@@ -1584,7 +1602,9 @@ async def edit_new_value_received(update: Update, context: CallbackContext):
     query, new_value = update.callback_query, ""
     message_to_reply = update.effective_message
 
-    if update.message and update.message.text == '/empty' and field == 'notes':
+    if update.message and re.fullmatch(r'/empty(?:@\w+)?', update.message.text, re.I):
+        if field != 'notes':
+            return await _reject_settings_input(update, context)
         new_value = None
     elif query:
         new_value = data.partition('_')[2]
@@ -1643,7 +1663,7 @@ async def edit_new_value_received(update: Update, context: CallbackContext):
                 await message_to_reply.reply_text("续订起算方式无效。")
             validation_failed = True
     elif field == 'notes':
-        note_val = str(new_value).strip()
+        note_val = '' if new_value is None else str(new_value).strip()
         if note_val and len(note_val) > MAX_NOTES_LEN:
             if message_to_reply:
                 await message_to_reply.reply_text(f"备注过长，请控制在 {MAX_NOTES_LEN} 个字符以内。")
@@ -1728,7 +1748,7 @@ async def remind_action_handler(update: Update, context: CallbackContext):
 
     if action == 'ask_days':
         await query.answer()
-        await _settings_prompt(query, session, "请输入您想提前几天收到提醒？（输入0则不提前提醒）")
+        await _settings_text_prompt(query, session, "请输入您想提前几天收到提醒？（输入0则不提前提醒）")
         return REMIND_GET_DAYS
 
     field = {'toggle_enabled': 'reminders_enabled', 'toggle_due_date': 'reminder_on_due_date'}.get(action)

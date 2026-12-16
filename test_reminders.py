@@ -263,7 +263,10 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
     def settings_update(self, *, data=None, text=None, chat=100, message_id=10, user=42):
         actor = SimpleNamespace(id=user)
         message = SimpleNamespace(message_id=message_id, text=text, reply_text=AsyncMock())
-        query = (SimpleNamespace(data=data, from_user=actor, answer=AsyncMock(),
+        message.reply_text.return_value = SimpleNamespace(message_id=123)
+        if text is not None:
+            message.reply_to_message = SimpleNamespace(message_id=123)
+        query = (SimpleNamespace(message=message, data=data, from_user=actor, answer=AsyncMock(),
                                  edit_message_text=AsyncMock()) if data is not None else None)
         return SimpleNamespace(callback_query=query, message=message if query is None else None,
                                effective_user=actor, effective_chat=SimpleNamespace(id=chat),
@@ -458,14 +461,63 @@ class Reminders(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.await_count, 2)
 
         old_screen_back = button('settingsback_')
+        reply.return_value = Message(100, now, chat)
         await dispatch(valid)
         await dispatch(old_screen_back)
         answer.assert_awaited_with(bot.SETTINGS_STALE, show_alert=True)
         await dispatch(text='ignored', reply_to=Message(9, now, chat))
-        reply.assert_awaited_with(bot.SETTINGS_STALE)
+        self.assertIn('/cancel', reply.await_args.args[0])
         self.assertEqual(self.row()['name'], 'sample')
-        await dispatch(text='renamed')
+        await dispatch(text='renamed', reply_to=Message(100, now, chat))
         self.assertEqual(self.row()['name'], 'renamed')
+        self.assertFalse(self.ctx.user_data)
+
+        # The same menu ID now targets a different field. A reply to the
+        # old field, to the menu itself or to nothing must not be consumed.
+        await dispatch(entry)
+        choice = button('editfield_category_')
+        reply.side_effect = bot.TelegramError('offline')
+        with self.assertRaises(bot.TelegramError):
+            await dispatch(choice)
+        reply.side_effect = None
+        reply.return_value = Message(101, now, chat)
+        await dispatch(choice)
+        self.assertIsInstance(reply.await_args.kwargs['reply_markup'], bot.ForceReply)
+        for target in (None, 10, 100):
+            await dispatch(text='wrong', reply_to=Message(target, now, chat) if target else None)
+            self.assertNotEqual(self.row()['category'], 'wrong')
+        await dispatch(text='/empty', reply_to=Message(101, now, chat))
+        await dispatch(text='correct', reply_to=Message(101, now, chat))
+        self.assertEqual(self.row()['category'], 'correct')
+
+        await dispatch(entry)
+        await dispatch(button('editfield_frequency_'))
+        reply.return_value = Message(102, now, chat)
+        await dispatch(button('editfreq_week_'))
+        await dispatch(text='7', reply_to=Message(101, now, chat))
+        self.assertEqual(self.row()['frequency_value'], 1)
+        await dispatch(text='0', reply_to=Message(102, now, chat))
+        await dispatch(text='3', reply_to=Message(102, now, chat))
+        self.assertEqual(self.row()['frequency_value'], 3)
+
+        with bot.get_db_connection() as db:
+            db.execute("UPDATE subscriptions SET notes = 'retain'")
+        await dispatch(bot.subscription_action_callback('edit', self.row()))
+        reply.return_value = Message(104, now, chat)
+        await dispatch(button('editfield_notes_'))
+        await dispatch(text='/empty', reply_to=Message(102, now, chat))
+        self.assertEqual(self.row()['notes'], 'retain')
+        await dispatch(text='/empty', reply_to=Message(104, now, chat))
+        self.assertIsNone(self.row()['notes'])
+
+        another = self.replace_settings_target()
+        await dispatch(bot.subscription_action_callback('remind', another))
+        reply.return_value = Message(103, now, chat)
+        await dispatch(button('remindaction_ask_days_'))
+        await dispatch(text='7', reply_to=Message(102, now, chat))
+        self.assertEqual(dict(self.row()), another)
+        await dispatch(text='5', reply_to=Message(103, now, chat))
+        self.assertEqual(self.row()['reminder_days'], 5)
         self.assertFalse(self.ctx.user_data)
 
         await dispatch(bot.subscription_action_callback('remind', self.row()))
